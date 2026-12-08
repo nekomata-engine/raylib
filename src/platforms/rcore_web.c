@@ -1807,7 +1807,11 @@ static EM_BOOL EmscriptenGamepadCallback(int eventType, const EmscriptenGamepadE
 static EM_BOOL EmscriptenTouchCallback(int eventType, const EmscriptenTouchEvent *touchEvent, void *userData)
 {
     // Register touch points count
+    // NOTE: Only the first MAX_TOUCH_POINTS touches are stored, so the count is clamped:
+    // the TOUCHEND removal below shifts entries up to pointCount, and an unclamped count
+    // reads and writes past the end of the pointId[] and position[] arrays
     CORE.Input.Touch.pointCount = touchEvent->numTouches;
+    if (CORE.Input.Touch.pointCount > MAX_TOUCH_POINTS) CORE.Input.Touch.pointCount = MAX_TOUCH_POINTS;
 
     double canvasWidth = 0.0;
     double canvasHeight = 0.0;
