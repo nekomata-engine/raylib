@@ -88,7 +88,7 @@ typedef struct {
 //----------------------------------------------------------------------------------
 // Defines and Macros
 //----------------------------------------------------------------------------------
-#define GAMEPAD_CHECK_INTERVAL  0.5     // Time in seconds between checks for disconnected gamepads
+#define GAMEPAD_CHECK_INTERVAL  0.25    // Time in seconds between checks for disconnected gamepads
 
 //----------------------------------------------------------------------------------
 // Global Variables Definition
@@ -769,11 +769,6 @@ void PollInputEvents(void)
     CORE.Input.Gamepad.lastButtonPressed = 0; // GAMEPAD_BUTTON_UNKNOWN
     //CORE.Input.Gamepad.axisCount = 0;
 
-    // Free slots of disconnected gamepads, Android sends no input event for those
-    // NOTE: Time goes back to 0 if window is closed and initialized again
-    double time = GetTime();
-    if ((time < platform.gamepadCheckTime) || ((time - platform.gamepadCheckTime) >= GAMEPAD_CHECK_INTERVAL)) FreeDisconnectedGamepadSlots();
-
     for (int i = 0; i < MAX_GAMEPADS; i++)
     {
         if (CORE.Input.Gamepad.ready[i]) // Check if gamepad is available
@@ -817,6 +812,16 @@ void PollInputEvents(void)
             CORE.Window.shouldClose = true;
             break;
         }
+    }
+
+    // Free slots of disconnected gamepads, Android sends no input event for those
+    // NOTE 1: Done after processing the events, so a slot is not available for at least one frame before it is used again
+    // NOTE 2: Time goes back to 0 if window is closed and initialized again
+    double time = GetTime();
+    if ((time < platform.gamepadCheckTime) || ((time - platform.gamepadCheckTime) >= GAMEPAD_CHECK_INTERVAL))
+    {
+        platform.gamepadCheckTime = time;
+        FreeDisconnectedGamepadSlots();
     }
 }
 
@@ -1236,14 +1241,6 @@ static int GetAndroidGamepadSlot(int32_t deviceId)
 static int ClaimAndroidGamepadSlot(int32_t deviceId)
 {
     int slot = GetAndroidGamepadSlot(deviceId);
-    if (slot != -1) return slot;
-
-    bool slotFree = false;
-    for (int i = 0; i < MAX_GAMEPADS; i++) slotFree = slotFree || !CORE.Input.Gamepad.ready[i];
-    if (!slotFree) return -1;
-
-    // A reconnected gamepad gets a new device id, free its old slot first so it can take it again
-    FreeDisconnectedGamepadSlots();
 
     for (int i = 0; (i < MAX_GAMEPADS) && (slot == -1); i++)
     {
@@ -1262,8 +1259,6 @@ static int ClaimAndroidGamepadSlot(int32_t deviceId)
 // NOTE: NDK input API does not report disconnections, only Java knows the devices connected
 static void FreeDisconnectedGamepadSlots(void)
 {
-    platform.gamepadCheckTime = GetTime();
-
     bool gamepadReady = false;
     for (int i = 0; i < MAX_GAMEPADS; i++) gamepadReady = gamepadReady || CORE.Input.Gamepad.ready[i];
     if (!gamepadReady) return;
@@ -1283,7 +1278,9 @@ static void FreeDisconnectedGamepadSlots(void)
         if (!CORE.Input.Gamepad.ready[i]) continue;
 
         jobject device = (*env)->CallStaticObjectMethod(env, deviceClass, getDeviceMethod, (jint)platform.gamepadDeviceId[i]);
-        if ((*env)->ExceptionCheck(env)) break; // Unknown state, keep the slots
+
+        // Devices connected are unknown, keep the slots
+        if ((*env)->ExceptionCheck(env)) break;
 
         if (device == NULL)
         {
@@ -1318,7 +1315,9 @@ static int32_t AndroidInputCallback(struct android_app *app, AInputEvent *event)
         {
             // Gamepad is "detected" on its first input event
             int gamepad = ClaimAndroidGamepadSlot(AInputEvent_getDeviceId(event));
-            if (gamepad == -1) return 1; // No free slot, gamepad ignored
+
+            // No free slot, gamepad ignored
+            if (gamepad == -1) return 1;
 
             CORE.Input.Gamepad.axisState[gamepad][GAMEPAD_AXIS_LEFT_X] = AMotionEvent_getAxisValue(
                     event, AMOTION_EVENT_AXIS_X, 0);
@@ -1392,7 +1391,9 @@ static int32_t AndroidInputCallback(struct android_app *app, AInputEvent *event)
                 bool buttonDown = (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN);
                 int32_t deviceId = AInputEvent_getDeviceId(event);
                 int gamepad = buttonDown? ClaimAndroidGamepadSlot(deviceId) : GetAndroidGamepadSlot(deviceId);
-                if (gamepad == -1) return 1; // No slot, gamepad ignored
+
+                // No slot, gamepad ignored
+                if (gamepad == -1) return 1;
 
                 if (buttonDown)
                 {
