@@ -50,7 +50,7 @@
 //#include <android/sensor.h>           // Required for: Android sensors functions (accelerometer, gyroscope, light...)
 
 #include <errno.h>                      // Required for: error types
-#include <jni.h>                        // Required for: JNIEnv and JavaVM [Used in OpenURL() and GetCurrentMonitor()]
+#include <jni.h>                        // Required for: JNIEnv and JavaVM [Used in OpenURL(), GetCurrentMonitor() and FreeDisconnectedGamepadSlots()]
 
 #include <EGL/egl.h>                    // Native platform windowing system interface
 
@@ -69,6 +69,10 @@ typedef struct {
     EGLSurface surface;                 // Surface to draw on, framebuffers (connected to context)
     EGLContext context;                 // Graphic context, mode in which drawing can be done
     EGLConfig config;                   // Graphic config
+
+    // Gamepad data
+    int32_t gamepadDeviceId[MAX_GAMEPADS]; // Android device using each gamepad slot, valid while the slot is ready
+    double gamepadCheckTime;            // Time of the last check for disconnected gamepads
 } PlatformData;
 
 typedef struct {
@@ -80,6 +84,11 @@ typedef struct {
 
     int32_t hoverPoints[MAX_TOUCH_POINTS];          // Hover Points
 } TouchRaw;
+
+//----------------------------------------------------------------------------------
+// Defines and Macros
+//----------------------------------------------------------------------------------
+#define GAMEPAD_CHECK_INTERVAL  0.5     // Time in seconds between checks for disconnected gamepads
 
 //----------------------------------------------------------------------------------
 // Global Variables Definition
@@ -267,6 +276,9 @@ void ClosePlatform(void);        // Close platform
 static void AndroidCommandCallback(struct android_app *app, int32_t cmd);           // Process Android activity lifecycle commands
 static int32_t AndroidInputCallback(struct android_app *app, AInputEvent *event);   // Process Android inputs
 static GamepadButton AndroidTranslateGamepadButton(int button);                     // Map Android gamepad button to raylib gamepad button
+static int GetAndroidGamepadSlot(int32_t deviceId);                                 // Get gamepad slot used by an Android device, -1 if none
+static int ClaimAndroidGamepadSlot(int32_t deviceId);                               // Get gamepad slot used by an Android device, taking a free one if required
+static void FreeDisconnectedGamepadSlots(void);                                     // Free gamepad slots of the Android devices no longer connected
 
 static void SetupFramebuffer(int width, int height); // Setup main framebuffer (required by InitPlatform())
 
@@ -757,6 +769,11 @@ void PollInputEvents(void)
     CORE.Input.Gamepad.lastButtonPressed = 0; // GAMEPAD_BUTTON_UNKNOWN
     //CORE.Input.Gamepad.axisCount = 0;
 
+    // Free slots of disconnected gamepads, Android sends no input event for those
+    // NOTE: Time goes back to 0 if window is closed and initialized again
+    double time = GetTime();
+    if ((time < platform.gamepadCheckTime) || ((time - platform.gamepadCheckTime) >= GAMEPAD_CHECK_INTERVAL)) FreeDisconnectedGamepadSlots();
+
     for (int i = 0; i < MAX_GAMEPADS; i++)
     {
         if (CORE.Input.Gamepad.ready[i]) // Check if gamepad is available
@@ -1203,6 +1220,87 @@ static GamepadButton AndroidTranslateGamepadButton(int button)
     }
 }
 
+// ANDROID: Get gamepad slot used by an Android device, -1 if none
+static int GetAndroidGamepadSlot(int32_t deviceId)
+{
+    for (int i = 0; i < MAX_GAMEPADS; i++)
+    {
+        if (CORE.Input.Gamepad.ready[i] && (platform.gamepadDeviceId[i] == deviceId)) return i;
+    }
+
+    return -1;
+}
+
+// ANDROID: Get gamepad slot used by an Android device, taking the lowest free one if it has none
+// NOTE: Returns -1 if all slots are in use by other gamepads
+static int ClaimAndroidGamepadSlot(int32_t deviceId)
+{
+    int slot = GetAndroidGamepadSlot(deviceId);
+    if (slot != -1) return slot;
+
+    bool slotFree = false;
+    for (int i = 0; i < MAX_GAMEPADS; i++) slotFree = slotFree || !CORE.Input.Gamepad.ready[i];
+    if (!slotFree) return -1;
+
+    // A reconnected gamepad gets a new device id, free its old slot first so it can take it again
+    FreeDisconnectedGamepadSlots();
+
+    for (int i = 0; (i < MAX_GAMEPADS) && (slot == -1); i++)
+    {
+        if (!CORE.Input.Gamepad.ready[i])
+        {
+            CORE.Input.Gamepad.ready[i] = true;
+            platform.gamepadDeviceId[i] = deviceId;
+            slot = i;
+        }
+    }
+
+    return slot;
+}
+
+// ANDROID: Free gamepad slots of the Android devices no longer connected
+// NOTE: NDK input API does not report disconnections, only Java knows the devices connected
+static void FreeDisconnectedGamepadSlots(void)
+{
+    platform.gamepadCheckTime = GetTime();
+
+    bool gamepadReady = false;
+    for (int i = 0; i < MAX_GAMEPADS; i++) gamepadReady = gamepadReady || CORE.Input.Gamepad.ready[i];
+    if (!gamepadReady) return;
+
+    JNIEnv *env = NULL;
+    JavaVM *vm = platform.app->activity->vm;
+
+    // Detach thread at the end only if it was attached here
+    bool attached = ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK);
+    if (!attached && ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK)) return;
+
+    jclass deviceClass = (*env)->FindClass(env, "android/view/InputDevice");
+    jmethodID getDeviceMethod = (deviceClass != NULL)? (*env)->GetStaticMethodID(env, deviceClass, "getDevice", "(I)Landroid/view/InputDevice;") : NULL;
+
+    for (int i = 0; (i < MAX_GAMEPADS) && (getDeviceMethod != NULL); i++)
+    {
+        if (!CORE.Input.Gamepad.ready[i]) continue;
+
+        jobject device = (*env)->CallStaticObjectMethod(env, deviceClass, getDeviceMethod, (jint)platform.gamepadDeviceId[i]);
+        if ((*env)->ExceptionCheck(env)) break; // Unknown state, keep the slots
+
+        if (device == NULL)
+        {
+            // Leave slot as never used, next gamepad must not get buttons or axes from this one
+            CORE.Input.Gamepad.ready[i] = false;
+            memset(CORE.Input.Gamepad.currentButtonState[i], 0, sizeof(CORE.Input.Gamepad.currentButtonState[i]));
+            memset(CORE.Input.Gamepad.previousButtonState[i], 0, sizeof(CORE.Input.Gamepad.previousButtonState[i]));
+            memset(CORE.Input.Gamepad.axisState[i], 0, sizeof(CORE.Input.Gamepad.axisState[i]));
+        }
+        else (*env)->DeleteLocalRef(env, device);
+    }
+
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (deviceClass != NULL) (*env)->DeleteLocalRef(env, deviceClass);
+    if (!attached) (*vm)->DetachCurrentThread(vm);
+}
+
 // ANDROID: Get input events
 static int32_t AndroidInputCallback(struct android_app *app, AInputEvent *event)
 {
@@ -1218,20 +1316,21 @@ static int32_t AndroidInputCallback(struct android_app *app, AInputEvent *event)
         if (FLAG_IS_SET(source, AINPUT_SOURCE_JOYSTICK) ||
             FLAG_IS_SET(source, AINPUT_SOURCE_GAMEPAD))
         {
-            // Assuming a single gamepad, "detected" on its input event
-            CORE.Input.Gamepad.ready[0] = true;
+            // Gamepad is "detected" on its first input event
+            int gamepad = ClaimAndroidGamepadSlot(AInputEvent_getDeviceId(event));
+            if (gamepad == -1) return 1; // No free slot, gamepad ignored
 
-            CORE.Input.Gamepad.axisState[0][GAMEPAD_AXIS_LEFT_X] = AMotionEvent_getAxisValue(
+            CORE.Input.Gamepad.axisState[gamepad][GAMEPAD_AXIS_LEFT_X] = AMotionEvent_getAxisValue(
                     event, AMOTION_EVENT_AXIS_X, 0);
-            CORE.Input.Gamepad.axisState[0][GAMEPAD_AXIS_LEFT_Y] = AMotionEvent_getAxisValue(
+            CORE.Input.Gamepad.axisState[gamepad][GAMEPAD_AXIS_LEFT_Y] = AMotionEvent_getAxisValue(
                     event, AMOTION_EVENT_AXIS_Y, 0);
-            CORE.Input.Gamepad.axisState[0][GAMEPAD_AXIS_RIGHT_X] = AMotionEvent_getAxisValue(
+            CORE.Input.Gamepad.axisState[gamepad][GAMEPAD_AXIS_RIGHT_X] = AMotionEvent_getAxisValue(
                     event, AMOTION_EVENT_AXIS_Z, 0);
-            CORE.Input.Gamepad.axisState[0][GAMEPAD_AXIS_RIGHT_Y] = AMotionEvent_getAxisValue(
+            CORE.Input.Gamepad.axisState[gamepad][GAMEPAD_AXIS_RIGHT_Y] = AMotionEvent_getAxisValue(
                     event, AMOTION_EVENT_AXIS_RZ, 0);
-            CORE.Input.Gamepad.axisState[0][GAMEPAD_AXIS_LEFT_TRIGGER] = AMotionEvent_getAxisValue(
+            CORE.Input.Gamepad.axisState[gamepad][GAMEPAD_AXIS_LEFT_TRIGGER] = AMotionEvent_getAxisValue(
                     event, AMOTION_EVENT_AXIS_BRAKE, 0)*2.0f - 1.0f;
-            CORE.Input.Gamepad.axisState[0][GAMEPAD_AXIS_RIGHT_TRIGGER] = AMotionEvent_getAxisValue(
+            CORE.Input.Gamepad.axisState[gamepad][GAMEPAD_AXIS_RIGHT_TRIGGER] = AMotionEvent_getAxisValue(
                     event, AMOTION_EVENT_AXIS_GAS, 0)*2.0f - 1.0f;
 
             // dpad is reported as an axis on android
@@ -1240,34 +1339,34 @@ static int32_t AndroidInputCallback(struct android_app *app, AInputEvent *event)
 
             if (dpadX == 1.0f)
             {
-                CORE.Input.Gamepad.currentButtonState[0][GAMEPAD_BUTTON_LEFT_FACE_RIGHT] = 1;
-                CORE.Input.Gamepad.currentButtonState[0][GAMEPAD_BUTTON_LEFT_FACE_LEFT] = 0;
+                CORE.Input.Gamepad.currentButtonState[gamepad][GAMEPAD_BUTTON_LEFT_FACE_RIGHT] = 1;
+                CORE.Input.Gamepad.currentButtonState[gamepad][GAMEPAD_BUTTON_LEFT_FACE_LEFT] = 0;
             }
             else if (dpadX == -1.0f)
             {
-                CORE.Input.Gamepad.currentButtonState[0][GAMEPAD_BUTTON_LEFT_FACE_RIGHT] = 0;
-                CORE.Input.Gamepad.currentButtonState[0][GAMEPAD_BUTTON_LEFT_FACE_LEFT] = 1;
+                CORE.Input.Gamepad.currentButtonState[gamepad][GAMEPAD_BUTTON_LEFT_FACE_RIGHT] = 0;
+                CORE.Input.Gamepad.currentButtonState[gamepad][GAMEPAD_BUTTON_LEFT_FACE_LEFT] = 1;
             }
             else
             {
-                CORE.Input.Gamepad.currentButtonState[0][GAMEPAD_BUTTON_LEFT_FACE_RIGHT] = 0;
-                CORE.Input.Gamepad.currentButtonState[0][GAMEPAD_BUTTON_LEFT_FACE_LEFT] = 0;
+                CORE.Input.Gamepad.currentButtonState[gamepad][GAMEPAD_BUTTON_LEFT_FACE_RIGHT] = 0;
+                CORE.Input.Gamepad.currentButtonState[gamepad][GAMEPAD_BUTTON_LEFT_FACE_LEFT] = 0;
             }
 
             if (dpadY == 1.0f)
             {
-                CORE.Input.Gamepad.currentButtonState[0][GAMEPAD_BUTTON_LEFT_FACE_DOWN] = 1;
-                CORE.Input.Gamepad.currentButtonState[0][GAMEPAD_BUTTON_LEFT_FACE_UP] = 0;
+                CORE.Input.Gamepad.currentButtonState[gamepad][GAMEPAD_BUTTON_LEFT_FACE_DOWN] = 1;
+                CORE.Input.Gamepad.currentButtonState[gamepad][GAMEPAD_BUTTON_LEFT_FACE_UP] = 0;
             }
             else if (dpadY == -1.0f)
             {
-                CORE.Input.Gamepad.currentButtonState[0][GAMEPAD_BUTTON_LEFT_FACE_DOWN] = 0;
-                CORE.Input.Gamepad.currentButtonState[0][GAMEPAD_BUTTON_LEFT_FACE_UP] = 1;
+                CORE.Input.Gamepad.currentButtonState[gamepad][GAMEPAD_BUTTON_LEFT_FACE_DOWN] = 0;
+                CORE.Input.Gamepad.currentButtonState[gamepad][GAMEPAD_BUTTON_LEFT_FACE_UP] = 1;
             }
             else
             {
-                CORE.Input.Gamepad.currentButtonState[0][GAMEPAD_BUTTON_LEFT_FACE_DOWN] = 0;
-                CORE.Input.Gamepad.currentButtonState[0][GAMEPAD_BUTTON_LEFT_FACE_UP] = 0;
+                CORE.Input.Gamepad.currentButtonState[gamepad][GAMEPAD_BUTTON_LEFT_FACE_DOWN] = 0;
+                CORE.Input.Gamepad.currentButtonState[gamepad][GAMEPAD_BUTTON_LEFT_FACE_UP] = 0;
             }
 
             return 1; // Handled gamepad axis motion
@@ -1288,14 +1387,18 @@ static int32_t AndroidInputCallback(struct android_app *app, AInputEvent *event)
 
             if (button != GAMEPAD_BUTTON_UNKNOWN)
             {
-                // Assuming a single gamepad, "detected" on its input event
-                CORE.Input.Gamepad.ready[0] = true;
+                // Gamepad is "detected" on its first input event, except for a button release:
+                // Android sends those for the buttons held on a gamepad that disconnects
+                bool buttonDown = (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN);
+                int32_t deviceId = AInputEvent_getDeviceId(event);
+                int gamepad = buttonDown? ClaimAndroidGamepadSlot(deviceId) : GetAndroidGamepadSlot(deviceId);
+                if (gamepad == -1) return 1; // No slot, gamepad ignored
 
-                if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN)
+                if (buttonDown)
                 {
-                    CORE.Input.Gamepad.currentButtonState[0][button] = 1;
+                    CORE.Input.Gamepad.currentButtonState[gamepad][button] = 1;
                 }
-                else CORE.Input.Gamepad.currentButtonState[0][button] = 0;  // Key up
+                else CORE.Input.Gamepad.currentButtonState[gamepad][button] = 0;  // Key up
 
                 return 1; // Handled gamepad button
             }
