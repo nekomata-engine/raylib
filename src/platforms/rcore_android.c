@@ -280,6 +280,7 @@ static int GetAndroidGamepadSlot(int32_t deviceId);                             
 static int ClaimAndroidGamepadSlot(int32_t deviceId);                               // Get gamepad slot used by an Android device, taking a free one if required
 static void FreeDisconnectedGamepadSlots(void);                                     // Free gamepad slots of the Android devices no longer connected
 
+static void CloseGraphicsDevice(void);               // Close surface, context and display
 static void SetupFramebuffer(int width, int height); // Setup main framebuffer (required by InitPlatform())
 
 static int android_read(void *cookie, char *buf, int size);
@@ -891,17 +892,44 @@ int InitPlatform(void)
     int pollResult = 0;
     int pollEvents = 0;
 
+    // Desired screen size, it can change while initializing graphics device
+    const int screenWidth = CORE.Window.screen.width;
+    const int screenHeight = CORE.Window.screen.height;
+
     // Wait for window to be initialized (display and context)
+    // NOTE: Android can take the window away before this loop ends (app sent to background while starting),
+    // no graphics resource can be loaded without it, so the next window is waited for
     while (!CORE.Window.ready)
     {
         // Process events until TIMEOUT is reached, which indicates no more events queued
-        while ((pollResult = ALooper_pollOnce(0, NULL, &pollEvents, ((void **)&platform.source)) > ALOOPER_POLL_TIMEOUT))
+        // NOTE: Without a window there is nothing to do, sleep until next event
+        while ((pollResult = ALooper_pollOnce(CORE.Window.ready? 0 : -1, NULL, &pollEvents, ((void **)&platform.source)) > ALOOPER_POLL_TIMEOUT))
         {
             // Process this event
             if (platform.source != NULL) platform.source->process(platform.app, platform.source);
 
-            // NOTE: It's highly likely destroyRequested will never be non-zero at the start of the activity lifecycle
-            //if (platform.app->destroyRequested != 0) CORE.Window.shouldClose = true;
+            // Window is gone or could not be used, or activity is destroyed: leave nothing of it behind,
+            // the next window can have another size
+            if (platform.contextRebindRequired || !CORE.Window.ready || (platform.app->destroyRequested != 0))
+            {
+            #if SUPPORT_MODULE_RTEXT
+                // NOTE: Default font texture goes with the context, but LoadFontDefault() does nothing while it is loaded
+                if (platform.device != EGL_NO_DISPLAY) UnloadFontDefault();
+            #endif
+                CloseGraphicsDevice();
+                platform.contextRebindRequired = false;
+                CORE.Window.ready = false;
+                CORE.Window.screen.width = screenWidth;
+                CORE.Window.screen.height = screenHeight;
+                CORE.Window.screenScale = MatrixIdentity();
+            }
+
+            // Activity is destroyed, no other window will come
+            if (platform.app->destroyRequested != 0)
+            {
+                ClosePlatform();
+                return -1;
+            }
         }
     }
 
@@ -913,7 +941,19 @@ int InitPlatform(void)
 // Close platform
 void ClosePlatform(void)
 {
-    // Close surface, context and display
+    CloseGraphicsDevice();
+
+    // NOTE: Reset global state in case the activity is being relaunched
+    if (platform.app->destroyRequested != 0)
+    {
+        CORE = (CoreData){ 0 };
+        platform = (PlatformData){ 0 };
+    }
+}
+
+// Close surface, context and display
+static void CloseGraphicsDevice(void)
+{
     if (platform.device != EGL_NO_DISPLAY)
     {
         eglMakeCurrent(platform.device, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -933,19 +973,12 @@ void ClosePlatform(void)
         eglTerminate(platform.device);
         platform.device = EGL_NO_DISPLAY;
     }
-
-    // NOTE: Reset global state in case the activity is being relaunched
-    if (platform.app->destroyRequested != 0)
-    {
-        CORE = (CoreData){ 0 };
-        platform = (PlatformData){ 0 };
-    }
 }
 
 // Initialize display device and framebuffer
 // NOTE: width and height represent the screen (framebuffer) desired size, not actual display size
 // If width or height are 0, default display size will be used for framebuffer size
-// NOTE: returns false in case graphic device could not be created
+// NOTE: returns -1 in case graphic device could not be created
 static int InitGraphicsDevice(void)
 {
     FLAG_SET(CORE.Window.flags, FLAG_FULLSCREEN_MODE);
@@ -1029,6 +1062,11 @@ static int InitGraphicsDevice(void)
     //ANativeWindow_setBuffersGeometry(platform.app->window, 0, 0, displayFormat);       // Force use of native display size
 
     platform.surface = eglCreateWindowSurface(platform.device, platform.config, platform.app->window, NULL);
+    if (platform.surface == EGL_NO_SURFACE)
+    {
+        TRACELOG(LOG_WARNING, "DISPLAY: Failed to create EGL window surface");
+        return -1;
+    }
 
     // There must be at least one frame displayed before the buffers are swapped
     //eglSwapInterval(platform.device, 1);
@@ -1103,7 +1141,7 @@ static void AndroidCommandCallback(struct android_app *app, int32_t cmd)
                     CORE.Window.display.height = ANativeWindow_getHeight(platform.app->window);
 
                     // Initialize graphics device (display device and OpenGL context)
-                    InitGraphicsDevice();
+                    if (InitGraphicsDevice() != 0) break;
 
                     // Initialize OpenGL context (states and resources)
                     // NOTE: CORE.Window.currentFbo.width and CORE.Window.currentFbo.height not used, stored as globals in rlgl
