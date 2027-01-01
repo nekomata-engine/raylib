@@ -1937,6 +1937,10 @@ void UpdateMusicStream(Music music)
         int frameCountStillNeeded = framesToStream;
         int frameCountReadTotal = 0;
 
+        // The decoder can run out before music.frameCount (file states more frames than it holds),
+        // only a looping music rewinds then, otherwise the frames not decoded stay silent
+        memset(AUDIO.System.pcmBuffer, 0, framesToStream*frameSize);
+
         switch (music.ctxType)
         {
         #if SUPPORT_FILEFORMAT_WAV
@@ -1949,7 +1953,7 @@ void UpdateMusicStream(Music music)
                         int frameCountRead = (int)drwav_read_pcm_frames_s16((drwav *)music.ctxData, frameCountStillNeeded, (short *)((char *)AUDIO.System.pcmBuffer + frameCountReadTotal*frameSize));
                         frameCountReadTotal += frameCountRead;
                         frameCountStillNeeded -= frameCountRead;
-                        if (frameCountStillNeeded == 0) break;
+                        if ((frameCountStillNeeded == 0) || !music.looping) break;
                         else drwav_seek_to_first_pcm_frame((drwav *)music.ctxData);
                     }
                 }
@@ -1960,7 +1964,7 @@ void UpdateMusicStream(Music music)
                         int frameCountRead = (int)drwav_read_pcm_frames_f32((drwav *)music.ctxData, frameCountStillNeeded, (float *)((char *)AUDIO.System.pcmBuffer + frameCountReadTotal*frameSize));
                         frameCountReadTotal += frameCountRead;
                         frameCountStillNeeded -= frameCountRead;
-                        if (frameCountStillNeeded == 0) break;
+                        if ((frameCountStillNeeded == 0) || !music.looping) break;
                         else drwav_seek_to_first_pcm_frame((drwav *)music.ctxData);
                     }
                 }
@@ -1974,7 +1978,7 @@ void UpdateMusicStream(Music music)
                     int frameCountRead = stb_vorbis_get_samples_short_interleaved((stb_vorbis *)music.ctxData, music.stream.channels, (short *)((char *)AUDIO.System.pcmBuffer + frameCountReadTotal*frameSize), frameCountStillNeeded*music.stream.channels);
                     frameCountReadTotal += frameCountRead;
                     frameCountStillNeeded -= frameCountRead;
-                    if (frameCountStillNeeded == 0) break;
+                    if ((frameCountStillNeeded == 0) || !music.looping) break;
                     else stb_vorbis_seek_start((stb_vorbis *)music.ctxData);
                 }
             } break;
@@ -1987,7 +1991,7 @@ void UpdateMusicStream(Music music)
                     int frameCountRead = (int)drmp3_read_pcm_frames_f32((drmp3 *)music.ctxData, frameCountStillNeeded, (float *)((char *)AUDIO.System.pcmBuffer + frameCountReadTotal*frameSize));
                     frameCountReadTotal += frameCountRead;
                     frameCountStillNeeded -= frameCountRead;
-                    if (frameCountStillNeeded == 0) break;
+                    if ((frameCountStillNeeded == 0) || !music.looping) break;
                     else drmp3_seek_to_start_of_stream((drmp3 *)music.ctxData);
                 }
             } break;
@@ -2017,7 +2021,7 @@ void UpdateMusicStream(Music music)
                     int frameCountRead = (int)drflac_read_pcm_frames_s16((drflac *)music.ctxData, frameCountStillNeeded, (short *)((char *)AUDIO.System.pcmBuffer + frameCountReadTotal*frameSize));
                     frameCountReadTotal += frameCountRead;
                     frameCountStillNeeded -= frameCountRead;
-                    if (frameCountStillNeeded == 0) break;
+                    if ((frameCountStillNeeded == 0) || !music.looping) break;
                     else drflac__seek_to_first_frame((drflac *)music.ctxData);
                 }
             } break;
